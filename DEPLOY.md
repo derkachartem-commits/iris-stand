@@ -245,3 +245,59 @@ docker exec iris_db psql -U postgres -d iris_db -c "update \"user\" set password
 - IRIS v3: `cases.status_id` всегда 0 — «открытые» считать по `state_id != Closed`, иначе счётчик врёт.
 - `auto_escalate` с шаблонами добавляет `title_prefix` шаблона в имя кейса (`[MDR]`).
 - fail2ban (jail sshd) банит за неверные пароли — залить ключ заранее, `fail2ban-client set sshd unbanip <ip>`.
+
+## LDAP-аутентификация
+
+Готовый шаблон переменных — `scripts/ldap.env.example`. Все ключи кладутся в `.env` стека
+(рядом с `docker-compose.yml`), затем контейнеры пересоздаются.
+
+Минимальный набор:
+
+```
+IRIS_AUTHENTICATION_TYPE=ldap
+LDAP_SERVER=dc1.example.local
+LDAP_PORT=636
+LDAP_USE_SSL=True
+LDAP_TLS_VERSION=1.2
+LDAP_USER_PREFIX=CORP\
+LDAP_USER_SUFFIX=,OU=Users,DC=example,DC=local
+LDAP_AUTHENTICATION_TYPE=search
+LDAP_SEARCH_DN=CN=svc_iris,OU=Service,DC=example,DC=local
+LDAP_ATTRIBUTE_IDENTIFIER=sAMAccountName
+LDAP_ATTRIBUTE_DISPLAY_NAME=displayName
+LDAP_ATTRIBUTE_MAIL=mail
+LDAP_VALIDATE_CERTIFICATE=True
+IRIS_AUTHENTICATION_CREATE_USER_IF_NOT_EXIST=True
+IRIS_NEW_USERS_DEFAULT_GROUP=Analysts
+IRIS_AUTHENTICATION_LOCAL_FALLBACK=True
+```
+
+Пояснения:
+
+* `LDAP_USER_PREFIX` / `LDAP_USER_SUFFIX` — как из логина собирается DN. Для AD это `CORP\` + `sAMAccountName`
+  и суффикс с OU пользователей; для OpenLDAP — `uid=` и `,ou=people,dc=...`.
+* `LDAP_AUTHENTICATION_TYPE=search` — сначала bind сервисным аккаунтом `LDAP_SEARCH_DN`
+  (пароль задаётся в интерфейсе IRIS/секретах), поиск пользователя, затем bind его учёткой.
+* `IRIS_AUTHENTICATION_LOCAL_FALLBACK=True` — оставляет локального `administrator` как аварийный вход.
+  Не выключать, пока LDAP не проверен.
+* `IRIS_AUTHENTICATION_CREATE_USER_IF_NOT_EXIST=True` — первый вход создаёт пользователя IRIS
+  в группе `IRIS_NEW_USERS_DEFAULT_GROUP`.
+* Если LDAP за приватным CA — положить `corp_ca.crt` в `iris/certificates/ldap/` и указать
+  `LDAP_CA_CERTIFICATE=corp_ca.crt`; для mTLS — ещё `LDAP_SERVER_CERTIFICATE` / `LDAP_PRIVATE_KEY`.
+
+Применение и проверка:
+
+```bash
+docker compose up -d --force-recreate app worker
+docker exec iris_app env | grep -E "AUTHENTICATION_TYPE|LDAP_" | head
+docker logs --tail=100 iris_app 2>&1 | grep -i ldap
+```
+
+Затем войти тестовым доменным пользователем в веб-интерфейс. Если логин не проходит:
+
+* `docker logs iris_app | grep -i ldap` — видно, на каком шаге отказ (bind сервисной учётки или поиск);
+* проверить bind вручную: `ldapsearch -H ldaps://dc1:636 -D "CN=svc_iris,..." -W -b "DC=...,DC=..." "(sAMAccountName=testuser)"`;
+* убедиться, что DN-суффикс совпадает с реальным OU, а `LDAP_VALIDATE_CERTIFICATE` не ломается
+  на имени хоста в сертификате (для теста допустимо `False`).
+
+Откат: убрать `IRIS_AUTHENTICATION_TYPE=ldap` (или выставить `local`) и пересоздать `app worker`.
