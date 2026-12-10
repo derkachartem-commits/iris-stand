@@ -301,3 +301,36 @@ docker logs --tail=100 iris_app 2>&1 | grep -i ldap
   на имени хоста в сертификате (для теста допустимо `False`).
 
 Откат: убрать `IRIS_AUTHENTICATION_TYPE=ldap` (или выставить `local`) и пересоздать `app worker`.
+
+## Где смотреть логи
+
+**Backend IRIS (app/worker).** Файлов внутри контейнера нет — приложение пишет в stdout,
+поэтому смотреть через docker: файл на хосте — `/var/lib/docker/containers/<id>/<id>-json.log`.
+
+```bash
+docker logs -f --tail=200 iris_app
+docker logs --since 30m iris_app 2>&1 | grep -iE "error|exception|traceback"
+docker logs --tail=200 iris_worker
+```
+
+Уровень: `LOG_LEVEL=info` в `.env`. Для разбора — `LOG_LEVEL=debug` и пересоздать `app worker`
+(не забыть вернуть назад, debug пишет много).
+
+**nginx.** Внутри контейнера `iris_nginx`: `/var/log/nginx/access.log` и `error.log` — это
+симлинки на stdout/stderr (то есть те же `docker logs iris_nginx`). Реальные файлы с аудитом:
+`/var/log/nginx/audit_platform_access.log` и `audit_platform_error.log`.
+
+```bash
+docker logs --tail=100 iris_nginx
+docker exec iris_nginx tail -50 /var/log/nginx/audit_platform_error.log
+docker exec iris_nginx tail -50 /var/log/nginx/audit_platform_access.log
+```
+
+**Postgres.** `docker logs iris_db`; медленные запросы — `log_min_duration_statement` в конфиге БД.
+
+**Коннекторы** пишут каждый в свой файл, а не в docker:
+`/opt/mdr-iris-sync/logs/mdr-iris-sync.log`, `/opt/iris/connectors/kdp/logs/kdp.log`,
+логи KUMA — в journal (`journalctl -u kuma-to-iris.service`), плюс их дашборды на localhost.
+
+**Ротация docker-логов** задаётся в `/etc/docker/daemon.json` (`log-opts: max-size/max-file`).
+Если не задана — json-лог растёт без предела, стоит проверить при разборе «кончилось место».
