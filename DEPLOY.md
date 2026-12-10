@@ -249,56 +249,106 @@ docker exec iris_db psql -U postgres -d iris_db -c "update \"user\" set password
 ## LDAP-аутентификация
 
 Готовый шаблон переменных — `scripts/ldap.env.example`. Все ключи кладутся в `.env` стека
-(рядом с `docker-compose.yml`), затем контейнеры пересоздаются.
+(рядом с `docker-compose.yml`) — сервисы `app`/`worker` читают его через `env_file: .env`,
+поэтому compose править не нужно. Затем контейнеры пересоздаются.
 
-Минимальный набор:
+Важно: это описание сверено с кодом стека (v3.0.0-beta.1), а не с общей документацией:
+`app/configuration.py`, `app/iris_engine/access_control/ldap_handler.py`, `app/business/auth.py`.
+
+### AD, вход по UPN (самый простой вариант)
 
 ```
 IRIS_AUTHENTICATION_TYPE=ldap
-LDAP_SERVER=dc1.example.local
+LDAP_SERVER=dc1.corp.local
 LDAP_PORT=636
 LDAP_USE_SSL=True
 LDAP_TLS_VERSION=1.2
-LDAP_USER_PREFIX=CORP\
-LDAP_USER_SUFFIX=,OU=Users,DC=example,DC=local
-LDAP_AUTHENTICATION_TYPE=search
-LDAP_SEARCH_DN=CN=svc_iris,OU=Service,DC=example,DC=local
+LDAP_AUTHENTICATION_TYPE=SIMPLE
+LDAP_USER_PREFIX=
+LDAP_USER_SUFFIX=@corp.local
+LDAP_SEARCH_DN=OU=Users,DC=corp,DC=local
 LDAP_ATTRIBUTE_IDENTIFIER=sAMAccountName
 LDAP_ATTRIBUTE_DISPLAY_NAME=displayName
 LDAP_ATTRIBUTE_MAIL=mail
-LDAP_VALIDATE_CERTIFICATE=True
+LDAP_SERVER_CERTIFICATE=ldap_server.crt
+LDAP_CA_CERTIFICATE=corp_ca.crt
+LDAP_CUSTOM_TLS_CONFIG=True
 IRIS_AUTHENTICATION_CREATE_USER_IF_NOT_EXIST=True
 IRIS_NEW_USERS_DEFAULT_GROUP=Analysts
 IRIS_AUTHENTICATION_LOCAL_FALLBACK=True
 ```
 
-Пояснения:
+Пользователь вводит в IRIS короткий логин (`ivanov`), а на LDAP уходит
+`LDAP_USER_PREFIX + логин + LDAP_USER_SUFFIX` = `ivanov@corp.local`.
 
-* `LDAP_USER_PREFIX` / `LDAP_USER_SUFFIX` — как из логина собирается DN. Для AD это `CORP\` + `sAMAccountName`
-  и суффикс с OU пользователей; для OpenLDAP — `uid=` и `,ou=people,dc=...`.
-* `LDAP_AUTHENTICATION_TYPE=search` — сначала bind сервисным аккаунтом `LDAP_SEARCH_DN`
-  (пароль задаётся в интерфейсе IRIS/секретах), поиск пользователя, затем bind его учёткой.
-* `IRIS_AUTHENTICATION_LOCAL_FALLBACK=True` — оставляет локального `administrator` как аварийный вход.
+### AD через NTLM
+
+```
+LDAP_AUTHENTICATION_TYPE=NTLM
+LDAP_USER_PREFIX=CORP\
+LDAP_USER_SUFFIX=
+```
+
+Тогда bind идёт как `CORP\ivanov`. При провижининге из логина вырезается домен
+(`_get_unique_identifier`), поиск по `sAMAccountName` идёт по `LDAP_SEARCH_DN`.
+
+### Ключевые моменты (из кода)
+
+* `LDAP_AUTHENTICATION_TYPE` — это **механизм bind в ldap3** для учётки самого пользователя:
+  `SIMPLE`, `NTLM`, `ANONYMOUS`, `SASL`. Значения `search` в этой сборке нет — оно
+  попадает в `Connection(authentication=...)`, падает исключением, и вход не проходит.
+  Сервисный аккаунт для «поиска» `LDAP_SEARCH_DN` — это только база поиска для
+  автопровижининга, а не отдельный режим аутентификации.
+* `LDAP_USER_PREFIX`/`LDAP_USER_SUFFIX` — простая склейка; спецсимволы логина
+  экранируются, сам суффикс — нет. Поэтому не дублируйте домен (`ivanov@corp.local@corp.local`).
+* `LDAP_USE_SSL=True` требует файл `LDAP_SERVER_CERTIFICATE` в `certificates/ldap/`:
+  без него приложение не стартует с `Unable to read LDAP certificate file`.
+  Приватный CA → `LDAP_CA_CERTIFICATE=corp_ca.crt`; для теста без проверки серта —
+  `LDAP_CUSTOM_TLS_CONFIG=False` (тогда ldap3 идёт по умолчанию, без валидации).
+* `LDAP_VALIDATE_CERTIFICATE` в этой версии читается в конфиг, но **нигде не используется** —
+  на проверку сертификата не влияет. Влияет только `LDAP_CUSTOM_TLS_CONFIG` (по умолчанию True →
+  `Tls(validate=CERT_REQUIRED)`).
+* `IRIS_AUTHENTICATION_CREATE_USER_IF_NOT_EXIST=True` требует `LDAP_SEARCH_DN` **и**
+  `LDAP_ATTRIBUTE_IDENTIFIER`: без них конфиг падает на старте. Поиск делается уже после
+  успешного bind пользователя; если по базе/атрибуту ничего не нашлось, будет
+  `IndexError` → вход не пройдёт, даже если пароль верный.
+* `IRIS_AUTHENTICATION_LOCAL_FALLBACK=True` — локальный `administrator` остаётся аварийным входом.
   Не выключать, пока LDAP не проверен.
-* `IRIS_AUTHENTICATION_CREATE_USER_IF_NOT_EXIST=True` — первый вход создаёт пользователя IRIS
-  в группе `IRIS_NEW_USERS_DEFAULT_GROUP`.
-* Если LDAP за приватным CA — положить `corp_ca.crt` в `iris/certificates/ldap/` и указать
-  `LDAP_CA_CERTIFICATE=corp_ca.crt`; для mTLS — ещё `LDAP_SERVER_CERTIFICATE` / `LDAP_PRIVATE_KEY`.
 
-Применение и проверка:
+### Диагностика (по строкам в логе)
+
+* `wrong login password for user 'x' using LDAP auth - falling back to local based on settings` —
+  **LDAP bind не прошёл** (неверный пароль, неверно собранный DN/UPN, заблокированная учётка),
+  и IRIS пустил по локальному паролю. То есть вход «работает», но LDAP фактически не используется.
+* `Cannot bind to ldap server: <last_error>` — LDAP ответил отказом на bind; текст `last_error`
+  показывает причину (invalidCredentials, unavailable, TLS и т.п.).
+* `Error : LDAPInvalidCredentialsResult` — учётка/пароль отклонены сервером.
+* Ошибок нет, но и входа нет — исключение до логирования: неверное значение
+  `LDAP_AUTHENTICATION_TYPE`, недоступный сервер/порт, или `IndexError` в провижининге.
+
+Проверка bind'а вручную (с хоста IRIS, до всяких правок в IRIS):
+
+```bash
+# UPN
+ldapsearch -H ldaps://dc1.corp.local:636 -D "ivanov@corp.local" -W -b "DC=corp,DC=local" -s base
+# DN
+ldapsearch -H ldaps://dc1.corp.local:636 -x -D "CN=Ivanov Ivan,OU=Users,DC=corp,DC=local" -W -s base
+```
+
+Поиск для провижининга:
+
+```bash
+ldapsearch -H ldaps://dc1.corp.local:636 -D "CN=svc_iris,OU=Service,DC=corp,DC=local" -W \
+  -b "OU=Users,DC=corp,DC=local" "(sAMAccountName=ivanov)" displayName mail
+```
+
+Применение:
 
 ```bash
 docker compose up -d --force-recreate app worker
 docker exec iris_app env | grep -E "AUTHENTICATION_TYPE|LDAP_" | head
 docker logs --tail=100 iris_app 2>&1 | grep -i ldap
 ```
-
-Затем войти тестовым доменным пользователем в веб-интерфейс. Если логин не проходит:
-
-* `docker logs iris_app | grep -i ldap` — видно, на каком шаге отказ (bind сервисной учётки или поиск);
-* проверить bind вручную: `ldapsearch -H ldaps://dc1:636 -D "CN=svc_iris,..." -W -b "DC=...,DC=..." "(sAMAccountName=testuser)"`;
-* убедиться, что DN-суффикс совпадает с реальным OU, а `LDAP_VALIDATE_CERTIFICATE` не ломается
-  на имени хоста в сертификате (для теста допустимо `False`).
 
 Откат: убрать `IRIS_AUTHENTICATION_TYPE=ldap` (или выставить `local`) и пересоздать `app worker`.
 
