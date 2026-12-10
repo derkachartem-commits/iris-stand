@@ -323,7 +323,10 @@ LDAP_USER_SUFFIX=
 * `Cannot bind to ldap server: <last_error>` — LDAP ответил отказом на bind; текст `last_error`
   показывает причину (invalidCredentials, unavailable, TLS и т.п.).
 * `Error : LDAPInvalidCredentialsResult` — учётка/пароль отклонены сервером.
-* Ошибок нет, но и входа нет — исключение до логирования: неверное значение
+* `LDAP_USER_PREFIX` и `LDAP_USER_SUFFIX` оба пустые — bind уходит «голым» логином (`ivanov`),
+  и AD его отклоняет: ожидается UPN (`ivanov@corp.local`) или DN. Симптом ровно как выше —
+  `falling back to local`. Проверка: `ldapsearch -H ldap://dc1:389 -x -D "ivanov@corp.local" -W -s base`.
+* * Ошибок нет, но и входа нет — исключение до логирования: неверное значение
   `LDAP_AUTHENTICATION_TYPE`, недоступный сервер/порт, или `IndexError` в провижининге.
 
 Проверка bind'а вручную (с хоста IRIS, до всяких правок в IRIS):
